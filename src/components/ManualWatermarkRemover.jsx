@@ -2,7 +2,6 @@ import React, { useState, useRef, useEffect } from 'react';
 import {
   SquareDashedMousePointer,
   Paintbrush,
-  Upload,
   Download,
   Eraser,
   Undo2,
@@ -17,10 +16,49 @@ import {
   inpaintImageData
 } from '../utils/inpaint';
 
-export default function ManualWatermarkRemover() {
-  const [file, setFile] = useState(null);
+const verifyVideoBlob = (blob) =>
+  new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(blob);
+    const video = document.createElement('video');
+    const timeout = window.setTimeout(() => {
+      cleanup();
+      URL.revokeObjectURL(url);
+      reject(new Error('The processed video could not be opened for preview.'));
+    }, 10000);
+    const cleanup = () => {
+      window.clearTimeout(timeout);
+      video.onloadedmetadata = null;
+      video.onerror = null;
+      video.removeAttribute('src');
+      video.load();
+    };
+
+    video.onloadedmetadata = () => {
+      if (
+        !video.videoWidth ||
+        !video.videoHeight ||
+        !Number.isFinite(video.duration) ||
+        video.duration <= 0
+      ) {
+        cleanup();
+        URL.revokeObjectURL(url);
+        reject(new Error('The processed video has invalid playback data.'));
+        return;
+      }
+      cleanup();
+      resolve(url);
+    };
+    video.onerror = () => {
+      cleanup();
+      URL.revokeObjectURL(url);
+      reject(new Error('The processed video could not be opened for preview.'));
+    };
+    video.preload = 'metadata';
+    video.src = url;
+  });
+
+export default function ManualWatermarkRemover({ file, mediaUrl }) {
   const [mediaType, setMediaType] = useState(null); // 'image' | 'video'
-  const [mediaUrl, setMediaUrl] = useState(null);
   const [tool, setTool] = useState('box'); // 'box' | 'brush'
   const [brushSize, setBrushSize] = useState(24);
   const [boxes, setBoxes] = useState([]);
@@ -31,6 +69,7 @@ export default function ManualWatermarkRemover() {
   const [isProcessing, setIsProcessing] = useState(false);
   const [progress, setProgress] = useState(0);
   const [resultUrl, setResultUrl] = useState(null);
+  const [error, setError] = useState('');
   const [mediaDims, setMediaDims] = useState({ width: 0, height: 0 });
 
   const displayCanvasRef = useRef(null);
@@ -39,42 +78,49 @@ export default function ManualWatermarkRemover() {
 
   useEffect(() => {
     return () => {
-      if (mediaUrl) URL.revokeObjectURL(mediaUrl);
       if (resultUrl) URL.revokeObjectURL(resultUrl);
     };
-  }, [mediaUrl, resultUrl]);
+  }, [resultUrl]);
 
   // Redraw canvas whenever boxes, strokes, or source changes
   useEffect(() => {
     redrawCanvas();
-  }, [boxes, strokes, currentBox, currentStroke, mediaDims]);
+  }, [boxes, strokes, currentBox, currentStroke, mediaDims, resultUrl]);
 
-  const handleFileUpload = (e) => {
-    const selected = e.target.files?.[0];
-    if (!selected) return;
-
-    if (mediaUrl) URL.revokeObjectURL(mediaUrl);
-    if (resultUrl) URL.revokeObjectURL(resultUrl);
-
-    const url = URL.createObjectURL(selected);
-    const isVideo = selected.type.startsWith('video/');
-    setFile(selected);
-    setMediaType(isVideo ? 'video' : 'image');
-    setMediaUrl(url);
+  useEffect(() => {
+    sourceImageRef.current = null;
+    setMediaDims({ width: 0, height: 0 });
     setBoxes([]);
     setStrokes([]);
     setResultUrl(null);
     setProgress(0);
+    setError('');
+    if (!file || !mediaUrl) {
+      setMediaType(null);
+      return undefined;
+    }
+
+    const isVideo = file.type.startsWith('video/');
+    let active = true;
+    setMediaType(isVideo ? 'video' : 'image');
 
     if (!isVideo) {
       const img = new Image();
       img.onload = () => {
+        if (!active) return;
         sourceImageRef.current = img;
         setMediaDims({ width: img.naturalWidth, height: img.naturalHeight });
       };
-      img.src = url;
+      img.onerror = () => {
+        if (active) setMediaDims({ width: 0, height: 0 });
+      };
+      img.src = mediaUrl;
     }
-  };
+
+    return () => {
+      active = false;
+    };
+  }, [file, mediaUrl]);
 
   const getCanvasCoords = (e) => {
     const canvas = displayCanvasRef.current;
@@ -215,52 +261,106 @@ export default function ManualWatermarkRemover() {
         setProgress(100);
       }, 'image/png');
     } else {
-      // Video frame-by-frame manual region removal
       const video = videoRef.current;
       const canvas = displayCanvasRef.current;
       const ctx = canvas.getContext('2d');
-
-      const stream = canvas.captureStream(30);
-      const recorder = new MediaRecorder(stream, {
-        mimeType: MediaRecorder.isTypeSupported('video/webm;codecs=vp9')
-          ? 'video/webm;codecs=vp9'
-          : 'video/webm',
-      });
-
+      let stream;
+      let recorder;
+      let recordingFinished;
+      setResultUrl(null);
+      setError('');
       const chunks = [];
-      recorder.ondataavailable = (e) => {
-        if (e.data.size > 0) chunks.push(e.data);
-      };
-      recorder.onstop = () => {
-        const blob = new Blob(chunks, { type: 'video/webm' });
-        setResultUrl(URL.createObjectURL(blob));
-        setIsProcessing(false);
-        setProgress(100);
-      };
-
-      video.currentTime = 0;
-      await new Promise((r) => (video.onseeked = r));
-
-      recorder.start();
-      video.play();
-
-      const processFrame = () => {
-        if (video.paused || video.ended) {
-          if (recorder.state === 'recording') recorder.stop();
-          return;
-        }
+      const renderCleanFrame = () => {
         ctx.drawImage(video, 0, 0, w, h);
         const frame = ctx.getImageData(0, 0, w, h);
-        const cleaned = inpaintImageData(frame, mask, 28);
-        ctx.putImageData(cleaned, 0, 0);
-
-        if (video.duration) {
-          setProgress(Math.min(99, Math.round((video.currentTime / video.duration) * 100)));
-        }
-        requestAnimationFrame(processFrame);
+        ctx.putImageData(inpaintImageData(frame, mask, 28), 0, 0);
       };
 
-      requestAnimationFrame(processFrame);
+      try {
+        if (typeof MediaRecorder === 'undefined' || !canvas.captureStream) {
+          throw new Error('Your browser does not support recording the processed video.');
+        }
+
+        if (video.currentTime > 0) {
+          await new Promise((resolve, reject) => {
+            const onSeeked = () => {
+              cleanup();
+              resolve();
+            };
+            const onError = () => {
+              cleanup();
+              reject(new Error('The video could not be rewound for processing.'));
+            };
+            const cleanup = () => {
+              video.removeEventListener('seeked', onSeeked);
+              video.removeEventListener('error', onError);
+            };
+            video.addEventListener('seeked', onSeeked, { once: true });
+            video.addEventListener('error', onError, { once: true });
+            video.currentTime = 0;
+          });
+        }
+
+        const mimeType = ['video/webm;codecs=vp8', 'video/webm'].find((type) =>
+          MediaRecorder.isTypeSupported(type)
+        );
+        if (!mimeType) {
+          throw new Error('Your browser does not support a compatible video format.');
+        }
+
+        video.pause();
+        renderCleanFrame();
+        stream = canvas.captureStream(0);
+        const videoTrack = stream.getVideoTracks()[0];
+        const requestFrame =
+          videoTrack && typeof videoTrack.requestFrame === 'function'
+            ? () => videoTrack.requestFrame()
+            : null;
+        if (!requestFrame) {
+          stream.getTracks().forEach((track) => track.stop());
+          stream = canvas.captureStream(30);
+        }
+        recorder = new MediaRecorder(stream, { mimeType });
+        recordingFinished = new Promise((resolve, reject) => {
+          recorder.ondataavailable = (event) => {
+            if (event.data.size > 0) chunks.push(event.data);
+          };
+          recorder.onerror = () => reject(new Error('The browser could not encode the processed video.'));
+          recorder.onstop = () => resolve(new Blob(chunks, { type: recorder.mimeType || mimeType }));
+        });
+
+        recorder.start(1000);
+        requestFrame?.();
+        await video.play();
+
+        while (!video.ended) {
+          await new Promise((resolve) => requestAnimationFrame(resolve));
+          if (video.ended) break;
+
+          renderCleanFrame();
+          requestFrame?.();
+          if (video.duration) {
+            setProgress(Math.min(99, Math.round((video.currentTime / video.duration) * 100)));
+          }
+        }
+
+        if (recorder.state === 'recording') recorder.stop();
+        const blob = await recordingFinished;
+        if (!blob.size) {
+          throw new Error('The browser created an empty video. Try processing the clip again.');
+        }
+
+        setResultUrl(await verifyVideoBlob(blob));
+        setProgress(100);
+      } catch (processingError) {
+        if (recorder?.state === 'recording') recorder.stop();
+        if (recordingFinished) await recordingFinished.catch(() => undefined);
+        setError(`Video cleanup failed: ${processingError.message}`);
+      } finally {
+        video.pause();
+        stream?.getTracks().forEach((track) => track.stop());
+        setIsProcessing(false);
+      }
     }
   };
 
@@ -295,21 +395,6 @@ export default function ManualWatermarkRemover() {
             <p className="text-xs text-slate-400">Draw boxes or paint exact watermark masks</p>
           </div>
         </div>
-
-        {/* Upload Zone */}
-        <label className="flex flex-col items-center justify-center border-2 border-dashed border-slate-700 hover:border-sky-500 rounded-xl p-5 cursor-pointer transition bg-slate-950/50">
-          <Upload className="w-7 h-7 text-sky-400 mb-2" />
-          <span className="text-sm font-medium text-slate-200">
-            {file ? file.name : 'Upload Image or Video'}
-          </span>
-          <span className="text-xs text-slate-500 mt-1">PNG, JPG, WEBP, MP4, WEBM</span>
-          <input
-            type="file"
-            accept="image/*,video/*"
-            onChange={handleFileUpload}
-            className="hidden"
-          />
-        </label>
 
         {/* Selection Tool Switcher */}
         <div className="space-y-3">
@@ -404,15 +489,32 @@ export default function ManualWatermarkRemover() {
             )}
           </button>
 
+          {error && (
+            <p role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-sm text-rose-300">
+              {error}
+            </p>
+          )}
+
           {resultUrl && (
-            <a
-              href={resultUrl}
-              download={`cleaned-manual-${file?.name?.split('.')[0] || 'media'}.${mediaType === 'video' ? 'webm' : 'png'}`}
-              className="w-full py-3 px-4 rounded-xl font-semibold text-sm flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-500 text-white transition"
-            >
-              <Download className="w-4 h-4" />
-              Download Clean {mediaType === 'video' ? 'Video' : 'Image'}
-            </a>
+            <>
+              <a
+                href={resultUrl}
+                download={`cleaned-manual-${file?.name?.replace(/\.[^.]+$/, '') || 'media'}.${mediaType === 'video' ? 'webm' : 'png'}`}
+                className="w-full py-3 px-4 rounded-xl font-semibold text-sm flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-500 text-white transition"
+              >
+                <Download className="w-4 h-4" />
+                Download Clean {mediaType === 'video' ? 'Video' : 'Image'}
+              </a>
+              {mediaType === 'video' && (
+                <button
+                  type="button"
+                  onClick={() => setResultUrl(null)}
+                  className="w-full rounded-xl bg-slate-800 px-4 py-2.5 text-xs font-semibold text-slate-200 transition hover:bg-slate-700"
+                >
+                  Edit selection
+                </button>
+              )}
+            </>
           )}
         </div>
       </div>
@@ -421,7 +523,9 @@ export default function ManualWatermarkRemover() {
       <div className="lg:col-span-8 bg-slate-900/90 border border-slate-800 rounded-2xl p-6 flex flex-col justify-between min-h-[480px]">
         <div className="flex items-center justify-between mb-4">
           <span className="text-xs font-medium uppercase tracking-wider text-slate-400">
-            Interactive Mask Canvas — Drag over watermark to select
+            {resultUrl && mediaType === 'video'
+              ? 'Processed video preview'
+              : 'Interactive Mask Canvas — Drag over watermark to select'}
           </span>
           {resultUrl && (
             <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-400 bg-emerald-500/10 border border-emerald-500/30 px-3 py-1 rounded-full">
@@ -455,6 +559,16 @@ export default function ManualWatermarkRemover() {
             />
           )}
 
+          {mediaType === 'video' && resultUrl && (
+            <video
+              key={resultUrl}
+              src={resultUrl}
+              controls
+              playsInline
+              preload="metadata"
+              className="max-h-[440px] max-w-full rounded-lg shadow-2xl"
+            />
+          )}
           <canvas
             ref={displayCanvasRef}
             onPointerDown={handlePointerDown}
@@ -462,7 +576,7 @@ export default function ManualWatermarkRemover() {
             onPointerUp={handlePointerUp}
             onPointerLeave={handlePointerUp}
             className={`max-h-[440px] max-w-full object-contain rounded-lg shadow-2xl cursor-crosshair touch-none ${
-              !file ? 'hidden' : ''
+              !file || (mediaType === 'video' && resultUrl) ? 'hidden' : ''
             }`}
           />
         </div>

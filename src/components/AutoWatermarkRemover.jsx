@@ -1,7 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import {
   Sparkles,
-  Upload,
   Download,
   Play,
   RotateCcw,
@@ -13,10 +12,8 @@ import {
 } from 'lucide-react';
 import { autoDetectWatermark, inpaintImageData } from '../utils/inpaint';
 
-export default function AutoWatermarkRemover() {
-  const [file, setFile] = useState(null);
+export default function AutoWatermarkRemover({ file, mediaUrl }) {
   const [mediaType, setMediaType] = useState(null); // 'image' | 'video'
-  const [mediaUrl, setMediaUrl] = useState(null);
   const [isProcessing, setIsProcessing] = useState(false);
   const [progress, setProgress] = useState(0);
   const [resultUrl, setResultUrl] = useState(null);
@@ -31,39 +28,42 @@ export default function AutoWatermarkRemover() {
 
   useEffect(() => {
     return () => {
-      if (mediaUrl) URL.revokeObjectURL(mediaUrl);
       if (resultUrl) URL.revokeObjectURL(resultUrl);
     };
-  }, [mediaUrl, resultUrl]);
+  }, [resultUrl]);
 
-  const handleFileUpload = (e) => {
-    const selected = e.target.files?.[0];
-    if (!selected) return;
-
+  useEffect(() => {
     sourceImageRef.current = null;
-    if (mediaUrl) URL.revokeObjectURL(mediaUrl);
-    if (resultUrl) URL.revokeObjectURL(resultUrl);
-
-    const url = URL.createObjectURL(selected);
-    const isVideo = selected.type.startsWith('video/');
-    setFile(selected);
-    setMediaType(isVideo ? 'video' : 'image');
-    setMediaUrl(url);
     setResultUrl(null);
     setProgress(0);
     setDetectedCount(0);
     setError('');
+    if (!file || !mediaUrl) {
+      setMediaType(null);
+      return undefined;
+    }
+
+    const isVideo = file.type.startsWith('video/');
+    let active = true;
+    setMediaType(isVideo ? 'video' : 'image');
 
     if (!isVideo) {
       const img = new Image();
       img.onload = () => {
+        if (!active) return;
         sourceImageRef.current = img;
         drawInitialPreview(img);
       };
-      img.onerror = () => setError('The selected image could not be opened.');
-      img.src = url;
+      img.onerror = () => {
+        if (active) setError('The selected image could not be opened.');
+      };
+      img.src = mediaUrl;
     }
-  };
+
+    return () => {
+      active = false;
+    };
+  }, [file, mediaUrl]);
 
   const drawInitialPreview = (source, widthOverride, heightOverride, showOverlay = showOverlayPreview) => {
     const canvas = canvasRef.current;
@@ -124,6 +124,13 @@ export default function AutoWatermarkRemover() {
 
       const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
       const mask = autoDetectWatermark(imgData);
+      let selectedPixels = 0;
+      for (let i = 0; i < mask.length; i++) {
+        if (mask[i] === 1) selectedPixels++;
+      }
+      if (selectedPixels === 0) {
+        throw new Error('No likely corner/edge watermark was detected. Use the Manual tool to select its location.');
+      }
       const cleaned = inpaintImageData(imgData, mask, sensitivity * 15);
       ctx.putImageData(cleaned, 0, 0);
 
@@ -211,8 +218,10 @@ export default function AutoWatermarkRemover() {
     if (!file) return;
     if (mediaType === 'image') {
       processImage();
-    } else {
+    } else if (detectedCount > 0) {
       processVideo();
+    } else {
+      setError('No likely corner/edge watermark was detected. Use the Manual tool to select its location.');
     }
   };
 
@@ -227,23 +236,11 @@ export default function AutoWatermarkRemover() {
           <div>
             <h2 className="font-semibold text-lg text-white">Auto-Detect Version</h2>
             <p className="text-xs text-slate-400">Automatic corner and edge detection</p>
+            <p className="mt-1 text-[11px] text-slate-500">
+              If the mark is missed or elsewhere, switch to Manual; your upload stays selected.
+            </p>
           </div>
         </div>
-
-        {/* Upload Zone */}
-        <label className="flex flex-col items-center justify-center border-2 border-dashed border-slate-700 hover:border-purple-500 rounded-xl p-6 cursor-pointer transition bg-slate-950/50">
-          <Upload className="w-8 h-8 text-purple-400 mb-2" />
-          <span className="text-sm font-medium text-slate-200">
-            {file ? file.name : 'Upload Image or Video'}
-          </span>
-          <span className="text-xs text-slate-500 mt-1">PNG, JPG, WEBP, MP4, WEBM</span>
-          <input
-            type="file"
-            accept="image/*,video/*"
-            onChange={handleFileUpload}
-            className="hidden"
-          />
-        </label>
 
         {/* Auto Detection Stats */}
         {file && (
